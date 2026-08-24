@@ -59,13 +59,15 @@ export class HttpClient {
 
     if (!res.ok) {
       let errorMessage = `HTTP ${res.status}`
+      let errorBody: unknown
       try {
-        const errorBody = (await res.json()) as { error?: string }
-        if (errorBody.error) errorMessage = errorBody.error
+        errorBody = (await res.json()) as { error?: string }
+        const parsed = errorBody as { error?: string }
+        if (parsed.error) errorMessage = parsed.error
       } catch {
         // ignore parse errors
       }
-      throw new LineHarnessError(errorMessage, res.status, `${method} ${path}`)
+      throw new LineHarnessError(errorMessage, res.status, `${method} ${path}`, errorBody)
     }
 
     return res.json() as Promise<T>

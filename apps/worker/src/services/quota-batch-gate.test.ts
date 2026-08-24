@@ -11,6 +11,9 @@ const dbMocks = {
   updateBroadcastLineRequestId: vi.fn(),
   createBroadcastInsight: vi.fn(),
   getLineAccountById: vi.fn(),
+  // No stop requested — this suite is about the quota gate. The stop gate has
+  // its own coverage in stop-batch-gate.test.ts.
+  isStopRequested: vi.fn(async () => false),
 };
 vi.mock('@line-crm/db', () => dbMocks);
 // No real delays in tests: neutralize stealth pacing between batches.

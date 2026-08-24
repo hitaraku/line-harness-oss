@@ -353,9 +353,12 @@ export async function getQueuedBroadcasts(db: D1Database): Promise<Broadcast[]> 
   //   - account_ids IS NOT NULL: multi-account-dedup queued batches
   // batch_offset >= 0: ロック中（-1）のものは除外
   // sent_at IS NULL: 完了済みは除外
+  // stop_requested_at IS NULL: 緊急停止された配信は除外。バッチループ側でも
+  //   フラグを見て中断するが、キューから外さないと次の cron tick で拾い直され、
+  //   「停止したのに tick ごとに再入する」row が残り続ける。
   const result = await db
     .prepare(
-      `SELECT * FROM broadcasts WHERE status = 'sending' AND batch_offset >= 0 AND sent_at IS NULL AND (segment_conditions IS NOT NULL OR account_ids IS NOT NULL) ORDER BY created_at ASC`,
+      `SELECT * FROM broadcasts WHERE status = 'sending' AND batch_offset >= 0 AND sent_at IS NULL AND stop_requested_at IS NULL AND (segment_conditions IS NOT NULL OR account_ids IS NOT NULL) ORDER BY created_at ASC`,
     )
     .all<Broadcast>();
   return result.results;

@@ -45,10 +45,66 @@ jobs:
           git switch -c "$branch"
           echo "name=$branch" >> "$GITHUB_OUTPUT"
 
+      # This fork carries local changes, so a merge can conflict. Two cases are
+      # handled differently:
+      #
+      #   packages/db/bootstrap.sql / bootstrap-meta.json are GENERATED from
+      #   schema.sql + migrations. Any upstream migration rewrites them, and
+      #   this fork's own migration is in them too, so they conflict on nearly
+      #   every sync. Hand-merging generated SQL is how a schema drifts away
+      #   from the migration chain it mirrors — the resolution is always to
+      #   regenerate, which packages/db/test/bootstrap.test.ts then verifies.
+      #
+      #   Anything else is a real decision for a person. Those still produce a
+      #   PR, but a DRAFT one carrying the conflict markers, so the sync is
+      #   visible instead of the job failing silently with nothing to look at.
+      - uses: pnpm/action-setup@v4
+        if: steps.detect.outputs.has_changes == 'true'
+      - uses: actions/setup-node@v4
+        if: steps.detect.outputs.has_changes == 'true'
+        with:
+          node-version: 20
+          cache: pnpm
+
       - name: Merge upstream/main
         if: steps.detect.outputs.has_changes == 'true'
+        id: merge
         run: |
-          git merge --no-edit upstream/main
+          set -o pipefail
+          if git merge --no-edit upstream/main; then
+            echo "state=clean" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          generated="packages/db/bootstrap.sql packages/db/bootstrap-meta.json"
+          remaining="$(git diff --name-only --diff-filter=U)"
+          for f in $generated; do
+            remaining="$(printf '%s\n' "$remaining" | grep -vFx "$f" || true)"
+          done
+
+          if [ -n "$(printf '%s' "$remaining" | tr -d '[:space:]')" ]; then
+            echo "Conflicts needing a human:"
+            printf '%s\n' "$remaining"
+            # Commit the conflicted tree so the branch is pushable and the
+            # markers are reviewable in the PR diff. The PR is opened as a
+            # draft, and Worker CI fails on it, so it cannot be merged by
+            # accident.
+            git add -A
+            git commit -m "merge upstream/main (CONFLICTS — resolve before merging)"
+            echo "state=conflict" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Only generated files conflict — regenerating."
+          for f in $generated; do
+            git checkout --ours -- "$f" || true
+            git add -- "$f"
+          done
+          pnpm install --frozen-lockfile
+          pnpm --dir packages/db generate:bootstrap
+          git add -- $generated
+          git commit --no-edit
+          echo "state=regenerated" >> "$GITHUB_OUTPUT"
 
       - name: Push update branch
         if: steps.detect.outputs.has_changes == 'true'
@@ -59,12 +115,23 @@ jobs:
         if: steps.detect.outputs.has_changes == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          STATE: ${{ steps.merge.outputs.state }}
         run: |
-          gh pr create \
-            --base main \
-            --head "${{ steps.branch.outputs.name }}" \
-            --title "chore: update from upstream" \
-            --body "This PR imports the latest Shudesu/line-harness-oss main into this fork.\n\nMerge this PR to receive upstream fixes and features, then let the existing Cloudflare deploy workflows update your environment."
+          if [ "$STATE" = "conflict" ]; then
+            title="chore: update from upstream (CONFLICTS — needs resolution)"
+            body=$'This PR imports the latest Shudesu/line-harness-oss main into this fork.\n\n**It contains unresolved conflict markers.** Resolve them on this branch, then run `./scripts/verify-fork.sh` before marking it ready. Worker CI will fail until the markers are gone.'
+            draft="--draft"
+          else
+            title="chore: update from upstream"
+            body=$'This PR imports the latest Shudesu/line-harness-oss main into this fork.\n\nMerge to receive upstream fixes and features, then let the existing Cloudflare deploy workflows update your environment.'
+            draft=""
+            if [ "$STATE" = "regenerated" ]; then
+              body="$body"$'\n\nThe generated D1 bootstrap files conflicted and were regenerated from schema.sql + migrations rather than merged by hand.'
+            fi
+          fi
+
+          gh pr create --base main --head "${{ steps.branch.outputs.name }}" \
+            --title "$title" --body "$body" $draft
 
       - name: No upstream changes
         if: steps.detect.outputs.has_changes == 'false'

@@ -107,6 +107,25 @@ CREATE TABLE IF NOT EXISTS affiliates (
   created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours'))
 );
 
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id            TEXT PRIMARY KEY,
+  -- NULL when the caller authenticated with the env-level API key rather than
+  -- a staff record. staff_name/staff_role are denormalized so the log stays
+  -- readable after a staff member is deleted.
+  staff_id      TEXT,
+  staff_name    TEXT,
+  staff_role    TEXT,
+  action        TEXT NOT NULL,          -- HTTP method: POST / PUT / PATCH / DELETE
+  resource_type TEXT NOT NULL,          -- first path segment after /api (e.g. 'broadcasts')
+  resource_id   TEXT,                   -- second segment when it looks like an id
+  path          TEXT NOT NULL,
+  status_code   INTEGER,
+  ip_address    TEXT,
+  user_agent    TEXT,
+  detail        TEXT,                   -- optional JSON blob, never request bodies
+  created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours'))
+);
+
 CREATE TABLE IF NOT EXISTS auto_replies (
   id               TEXT PRIMARY KEY,
   keyword          TEXT NOT NULL,
@@ -190,6 +209,20 @@ CREATE TABLE IF NOT EXISTS bookings (
   FOREIGN KEY (menu_id) REFERENCES menus(id)
 );
 
+CREATE TABLE IF NOT EXISTS broadcast_approvals (
+  id                TEXT PRIMARY KEY,
+  broadcast_id      TEXT NOT NULL REFERENCES broadcasts (id) ON DELETE CASCADE,
+  requested_by      TEXT NOT NULL,
+  requested_by_name TEXT,
+  audience_count    INTEGER NOT NULL DEFAULT 0,
+  status            TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected')) DEFAULT 'pending',
+  decided_by        TEXT,
+  decided_by_name   TEXT,
+  decided_at        TEXT,
+  reason            TEXT,
+  created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours'))
+);
+
 CREATE TABLE IF NOT EXISTS broadcast_insights (
   id                  TEXT PRIMARY KEY,
   broadcast_id        TEXT NOT NULL REFERENCES broadcasts(id) ON DELETE CASCADE,
@@ -228,7 +261,7 @@ CREATE TABLE IF NOT EXISTS "broadcasts" (
   account_ids        TEXT CHECK (account_ids IS NULL OR json_valid(account_ids)),
   dedup_priority     TEXT CHECK (dedup_priority IS NULL OR json_valid(dedup_priority)),
   failed_account_ids TEXT CHECK (failed_account_ids IS NULL OR json_valid(failed_account_ids))
-, dedup_progress TEXT, batch_lock_at TEXT, track_links INTEGER NOT NULL DEFAULT 1);
+, dedup_progress TEXT, batch_lock_at TEXT, track_links INTEGER NOT NULL DEFAULT 1, stop_requested_at TEXT, stop_requested_by TEXT);
 
 CREATE TABLE IF NOT EXISTS calendar_bookings (
   id             TEXT PRIMARY KEY,
@@ -923,6 +956,14 @@ CREATE TABLE IF NOT EXISTS staff_menus (
   FOREIGN KEY (menu_id) REFERENCES menus(id)
 );
 
+CREATE TABLE IF NOT EXISTS staff_permissions (
+  id         TEXT PRIMARY KEY,
+  staff_id   TEXT NOT NULL REFERENCES staff_members (id) ON DELETE CASCADE,
+  permission TEXT NOT NULL,
+  effect     TEXT NOT NULL CHECK (effect IN ('grant', 'revoke')),
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours'))
+);
+
 CREATE TABLE IF NOT EXISTS staff_shifts (
   id          TEXT PRIMARY KEY,
   staff_id    TEXT NOT NULL,
@@ -1171,6 +1212,14 @@ CREATE INDEX IF NOT EXISTS idx_affiliate_links_offer ON affiliate_links (offer_i
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_affiliates_friend ON affiliates (friend_id) WHERE friend_id IS NOT NULL;
 
+CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_resource ON audit_logs(resource_type, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_staff ON audit_logs(staff_id, created_at DESC);
+
 CREATE INDEX IF NOT EXISTS idx_auto_replies_template_id ON auto_replies(template_id);
 
 CREATE INDEX IF NOT EXISTS idx_automation_logs_automation ON automation_logs (automation_id);
@@ -1184,6 +1233,12 @@ CREATE INDEX IF NOT EXISTS idx_bookings_account_status_starts ON bookings (line_
 CREATE INDEX IF NOT EXISTS idx_bookings_friend_starts ON bookings (friend_id, starts_at DESC);
 
 CREATE INDEX IF NOT EXISTS idx_bookings_staff_overlap ON bookings (staff_id, status, starts_at, block_ends_at);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_broadcast_approvals_pending
+  ON broadcast_approvals(broadcast_id) WHERE status = 'pending';
+
+CREATE INDEX IF NOT EXISTS idx_broadcast_approvals_status
+  ON broadcast_approvals(status, created_at DESC);
 
 CREATE INDEX IF NOT EXISTS idx_broadcast_insights_broadcast_id ON broadcast_insights(broadcast_id);
 
@@ -1366,6 +1421,9 @@ CREATE INDEX IF NOT EXISTS idx_staff_availability_rules_staff
 CREATE UNIQUE INDEX IF NOT EXISTS idx_staff_members_api_key ON staff_members(api_key);
 
 CREATE INDEX IF NOT EXISTS idx_staff_members_role ON staff_members(role);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_staff_permissions_unique
+  ON staff_permissions(staff_id, permission);
 
 CREATE INDEX IF NOT EXISTS idx_stripe_events_friend ON stripe_events (friend_id);
 
