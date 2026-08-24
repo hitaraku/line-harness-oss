@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { getClient } from "../client.js";
+import { describeGuardrailRefusal } from "../guardrails.js";
 
 export function registerBroadcast(server: McpServer): void {
   server.tool(
@@ -52,6 +53,18 @@ export function registerBroadcast(server: McpServer): void {
         .describe(
           "Set false to disable automatic URL shortening (/t/ tracking links). URLs are sent as-is. Default true.",
         ),
+      confirmed: z
+        .boolean()
+        .default(false)
+        .describe(
+          "Acknowledge the audience size and actually send. When the deployment sets REQUIRE_SEND_CONFIRMATION, a send without this returns the recipient count instead of delivering. Ask the human before setting it.",
+        ),
+      dryRun: z
+        .boolean()
+        .default(false)
+        .describe(
+          "Report how many people the broadcast would reach and send nothing. Use this first when the audience size is not already known.",
+        ),
     },
     async ({
       title,
@@ -64,6 +77,8 @@ export function registerBroadcast(server: McpServer): void {
       altText,
       accountId,
       trackLinks,
+      confirmed,
+      dryRun,
     }) => {
       try {
         const client = getClient();
@@ -182,9 +197,34 @@ export function registerBroadcast(server: McpServer): void {
           trackLinks,
         });
 
+        // Dry run: report the audience and leave the broadcast as a draft the
+        // human can inspect, rather than deleting it — a preview that destroys
+        // its own subject cannot then be confirmed.
+        if (dryRun && !scheduledAt) {
+          const preview = await client.broadcasts.previewSend(broadcast.id);
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: JSON.stringify(
+                  {
+                    success: true,
+                    dryRun: true,
+                    broadcastId: broadcast.id,
+                    preview,
+                    note: "Nothing was sent. The broadcast is saved as a draft. Confirm the recipient count with the operator, then call this tool again with confirmed: true.",
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
+
         const result = scheduledAt
           ? broadcast
-          : await client.broadcasts.send(broadcast.id);
+          : await client.broadcasts.send(broadcast.id, { confirmed });
 
         return {
           content: [
@@ -199,6 +239,20 @@ export function registerBroadcast(server: McpServer): void {
           ],
         };
       } catch (error) {
+        // Guardrail refusals are not failures — they are the system asking for
+        // a decision. Surface the structured detail (recipient count, approval
+        // request, daily cap) so the agent relays it to the human instead of
+        // reporting a generic error and retrying blind.
+        const guardrail = describeGuardrailRefusal(error);
+        if (guardrail) {
+          return {
+            content: [
+              { type: "text" as const, text: JSON.stringify(guardrail, null, 2) },
+            ],
+            isError: true,
+          };
+        }
+
         return {
           content: [
             {

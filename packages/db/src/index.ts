@@ -36,6 +36,11 @@ export * from './affiliate-report';
 export * from './account-settings';
 export * from './webinars';
 export * from './admin-sso';
+// Safety guardrails — every one is dormant until its env var is set.
+export * from './audit-logs';
+export * from './staff-permissions';
+export * from './broadcast-approvals';
+export * from './delivery-guardrails';
 
 /**
  * Thin wrapper around D1Database.

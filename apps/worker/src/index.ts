@@ -33,6 +33,10 @@ import { sendBookingNotification } from './services/booking-notifier.js';
 import { DEFAULT_ACCOUNT_SETTINGS } from './services/booking-types.js';
 import { authMiddleware } from './middleware/auth.js';
 import { rateLimitMiddleware } from './middleware/rate-limit.js';
+import { auditLogMiddleware } from './middleware/audit-log.js';
+import auditLogs from './routes/audit-logs.js';
+import broadcastApprovals from './routes/broadcast-approvals.js';
+import { readSafetyConfig } from './lib/safety-config.js';
 import { webhook } from './routes/webhook.js';
 import { friends } from './routes/friends.js';
 import { tags } from './routes/tags.js';
@@ -144,6 +148,14 @@ export type Env = {
     WORKER_PUBLIC_URL?: string;
     ADMIN_PUBLIC_URL?: string;
     LIFF_PUBLIC_URL?: string;
+    // Safety guardrails (lib/safety-config.ts). All optional and all off by
+    // default: an install that sets none of them behaves exactly as before.
+    AUDIT_LOG_ENABLED?: string;          // 'true' → record every write request
+    DATA_RETENTION_DAYS?: string;        // e.g. '90' → purge older audit rows from cron
+    APPROVAL_THRESHOLD?: string;         // e.g. '100' → larger sends need a second person
+    DAILY_BROADCAST_LIMIT?: string;      // e.g. '10' → further sends answer 429
+    REQUIRE_SEND_CONFIRMATION?: string;  // 'true' → a send needs `confirmed: true`
+    RBAC_ENABLED?: string;               // 'true' → enforce per-permission checks
     // Google Calendar booking sync. Store the private key as a Worker secret.
     // Calendar owners only enter/share their Google Calendar ID in admin UI.
     GOOGLE_SERVICE_ACCOUNT_EMAIL?: string;
@@ -201,6 +213,11 @@ app.use('*', rateLimitMiddleware);
 // Auth middleware — skips /webhook and /docs automatically
 app.use('*', authMiddleware);
 
+// Audit log — after auth so the staff identity is resolved, and non-blocking:
+// it records on the way out and never fails a request. No-op unless
+// AUDIT_LOG_ENABLED=true.
+app.use('*', auditLogMiddleware);
+
 // Mount route groups — MVP & Round 2
 app.route('/', webhook);
 app.route('/', friends);
@@ -251,6 +268,8 @@ app.route('/', accountSettings);
 app.route('/', meetCallback);
 app.route('/', messageTemplates);
 app.route('/', dedupPreview);
+app.route('/', auditLogs);
+app.route('/', broadcastApprovals);
 app.route('/', profileRefresh);
 app.route('/', richMenuGroups);
 app.route('/', webinarRoutes);
@@ -974,6 +993,23 @@ async function scheduled(
     recoverStalledBroadcasts(env.DB),
     recoverStuckDeliveries(env.DB),
   ]);
+
+  // Data retention — trim audit rows past DATA_RETENTION_DAYS. Bounded per tick
+  // inside purgeAuditLogs, so a first run against a large backlog takes several
+  // ticks instead of eating this invocation's wall-clock. Skipped entirely when
+  // the variable is unset.
+  const safetyConfig = readSafetyConfig(env);
+  if (safetyConfig.dataRetentionDays !== null) {
+    try {
+      const { purgeAuditLogs } = await import('@line-crm/db');
+      const deleted = await purgeAuditLogs(env.DB, safetyConfig.dataRetentionDays);
+      if (deleted > 0) {
+        console.log(`[data-retention] purged ${deleted} audit log rows`);
+      }
+    } catch (e) {
+      console.error('data-retention error:', e);
+    }
+  }
 
   // Booking / event-booking リマインドは時刻厳守 + 軽量 (数件/tick、上限100件) なので、
   // 重い配信・insight ジョブより先に実行する。以前は最後に置かれていたため、

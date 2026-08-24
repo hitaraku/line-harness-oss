@@ -9,6 +9,7 @@ import {
   jstNow,
   updateBroadcastLineRequestId,
   createBroadcastInsight,
+  isStopRequested,
 } from '@line-crm/db';
 import type { Broadcast } from '@line-crm/db';
 import type { LineClient } from '@line-crm/line-sdk';
@@ -198,6 +199,13 @@ export async function processBroadcastSend(
       const unit = `bcast_${broadcast.id.slice(0, 8)}`;
       for (let i = 0; i < followingFriends.length; i += MULTICAST_BATCH_SIZE) {
         const batchIndex = Math.floor(i / MULTICAST_BATCH_SIZE);
+        // Emergency stop for the inline path. This loop sleeps between batches
+        // for stealth staggering, which is exactly the window an operator has
+        // to react in — so the flag is read at the top of every batch.
+        if (await isStopRequested(db, broadcast.id)) {
+          console.log(`[broadcast] ${broadcast.id} stopped by operator at batch ${batchIndex}`);
+          break;
+        }
         const batch = followingFriends.slice(i, i + MULTICAST_BATCH_SIZE);
         const lineUserIds = batch.map((f) => f.line_user_id);
 
@@ -578,6 +586,16 @@ async function processQueuedBroadcastBatches(
     // tick resumes from here once back under the limit.
     if (quotaEnv && (await isQuotaExceeded(db, quotaEnv))) {
       await updateBroadcastBatchProgress(db, broadcast.id, currentOffset, 0);
+      return;
+    }
+    // Emergency stop. Checked on the same cadence as the quota gate, so a stop
+    // requested mid-run takes effect after at most one more batch. Progress is
+    // persisted with the offset unlocked, exactly like the quota path — the row
+    // then leaves the queue entirely (getQueuedBroadcasts filters on the flag),
+    // so it is not resumed on the next tick.
+    if (await isStopRequested(db, broadcast.id)) {
+      await updateBroadcastBatchProgress(db, broadcast.id, currentOffset, 0);
+      console.log(`[broadcast] ${broadcast.id} stopped by operator at offset ${currentOffset}`);
       return;
     }
     const batch = friends.slice(currentOffset, currentOffset + deliveryBatchSize);

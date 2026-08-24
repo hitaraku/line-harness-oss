@@ -22,7 +22,9 @@ import {
 import { computeDedupBroadcastPreview } from '../services/dedup-broadcast.js';
 import { processSegmentSend } from '../services/segment-send.js';
 import type { SegmentCondition } from '../services/segment-query.js';
-import { getLineAccountById } from '@line-crm/db';
+import { getLineAccountById, requestBroadcastStop } from '@line-crm/db';
+import { evaluateSendGuardrails, readSendOptions } from '../services/send-guardrails.js';
+import { requirePermission } from '../middleware/permission-guard.js';
 import type { Env } from '../index.js';
 import {
   assertNoUnresolvedBroadcastVariables,
@@ -573,7 +575,7 @@ function isLockedUsageRecord(
 // 進入しうる (2026-04-10 19:50 の重複配信事故 broadcast 0069eb9f / 57c9667d)。
 // 既存の lock 修正 (a27ad9f / bffcdf8 / 3ac2fec) は cron / scheduled 経路を
 // 守ったが、API direct 経路は未対応のままだった。
-broadcasts.post('/api/broadcasts/:id/send', async (c) => {
+broadcasts.post('/api/broadcasts/:id/send', requirePermission('broadcast.send'), async (c) => {
   try {
     const id = c.req.param('id');
     const existing = await getBroadcastById(c.env.DB, id);
@@ -586,6 +588,17 @@ broadcasts.post('/api/broadcasts/:id/send', async (c) => {
     if (variableError) {
       return c.json({ success: false, error: variableError }, 400);
     }
+
+    // Opt-in safety guardrails: daily cap, dry run, approval workflow, and the
+    // explicit confirmation step. Runs before the quota checks below because a
+    // dry run must answer even while over quota — that is when an operator most
+    // needs to know how large the send would be.
+    const guardrailResponse = await evaluateSendGuardrails(
+      c,
+      existing,
+      await readSendOptions(c),
+    );
+    if (guardrailResponse) return guardrailResponse;
 
     // Opt-in usage quota: while over the limit, bulk sends are refused with a
     // structured 403 the admin UI can explain (1:1 replies are unaffected).
@@ -1255,6 +1268,46 @@ broadcasts.post('/api/segments/count', async (c) => {
     console.error('POST /api/segments/count error:', err);
     return c.json({ success: false, error: 'Invalid segment conditions' }, 400);
   }
+});
+
+/**
+ * Emergency stop.
+ *
+ * Sets a flag that the batch loops read between batches, so a send in progress
+ * halts after the batch it is on rather than running to completion. Batches
+ * already handed to LINE cannot be recalled — this bounds the damage, it does
+ * not undo it.
+ *
+ * Deliberately not gated behind an env flag and open to every role: stopping is
+ * the safe direction, and the person who spots a bad send is often not the one
+ * who started it.
+ */
+broadcasts.post('/api/broadcasts/:id/stop', requirePermission('broadcast.stop'), async (c) => {
+  const id = c.req.param('id');
+  const staff = c.get('staff');
+
+  const existing = await getBroadcastById(c.env.DB, id);
+  if (!existing) {
+    return c.json({ success: false, error: 'Broadcast not found' }, 404);
+  }
+
+  const result = await requestBroadcastStop(c.env.DB, id, staff?.id ?? null);
+  if (!result.ok) {
+    return c.json(
+      {
+        success: false,
+        error: 'not_stoppable',
+        message: `この配信は停止できません（現在のステータス: ${existing.status}）`,
+      },
+      409,
+    );
+  }
+
+  return c.json({
+    success: true,
+    data: { id, status: existing.status, stopRequested: true },
+    message: '停止を要求しました。送信中のバッチが完了した時点で以降の送信を中断します。',
+  });
 });
 
 export { broadcasts };
